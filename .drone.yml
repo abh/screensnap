@@ -9,7 +9,7 @@ environment:
 
 steps:
   - name: test
-    image: golang:1.23.4
+    image: golang:1.24
     volumes:
       - name: go
         path: /go
@@ -32,7 +32,7 @@ steps:
       repo: ntppool/screensnap
       registry: harbor.ntppool.org
       auto_tag: true
-      tags: SHA7,${DRONE_SOURCE_BRANCH}
+      tags: "${DRONE_BRANCH},build-${DRONE_BUILD_NUMBER},SHAABBREV,SHA7"
       cache: true
       username:
         from_secret: harbor_username
@@ -48,6 +48,6 @@ volumes:
 
 ---
 kind: signature
-hmac: f35f566ecc92c3041bf6265d0d35835621497cdad9f80b2af37cc92949f5da08
+hmac: 8179d809a3af9cf059265b17a1db1cad362febcd822e4bdb17e3e031cacc536e
 
 ...

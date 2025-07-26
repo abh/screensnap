@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -49,6 +52,103 @@ func offsetHandler(mainCtx context.Context, upstream string) func(echo.Context) 
 }
 
 var propagator = propagation.TraceContext{}
+
+// getNetworkIdleDuration returns the network idle duration from environment variable or default
+func getNetworkIdleDuration() time.Duration {
+	if durStr := os.Getenv("NETWORK_IDLE_DURATION"); durStr != "" {
+		if dur, err := time.ParseDuration(durStr); err == nil {
+			return dur
+		}
+	}
+	// Default to 1 second if not specified or invalid
+	return 1 * time.Second
+}
+
+// getLoadingTimeout returns the total loading timeout from environment variable or default
+func getLoadingTimeout() time.Duration {
+	if timeoutStr := os.Getenv("LOADING_TIMEOUT"); timeoutStr != "" {
+		if seconds, err := strconv.Atoi(timeoutStr); err == nil && seconds > 0 {
+			return time.Duration(seconds) * time.Second
+		}
+	}
+	// Default to 10 seconds if not specified or invalid
+	return 10 * time.Second
+}
+
+// waitForNetworkIdle waits until network activity subsides for the specified duration
+func waitForNetworkIdle(ctx context.Context, idleDuration time.Duration) error {
+	var mu sync.Mutex
+	var lastRequestTime time.Time
+	requestActive := false
+
+	// Listen for network events
+	chromedp.ListenTarget(ctx, func(ev interface{}) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch ev.(type) {
+		case *network.EventRequestWillBeSent:
+			requestActive = true
+			lastRequestTime = time.Now()
+		case *network.EventLoadingFinished, *network.EventLoadingFailed:
+			lastRequestTime = time.Now()
+		}
+	})
+
+	// Wait for network to become idle
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			mu.Lock()
+			if requestActive && time.Since(lastRequestTime) > idleDuration {
+				mu.Unlock()
+				return nil
+			}
+			mu.Unlock()
+		}
+	}
+}
+
+// waitForGraphElement waits for the graph element to be present and have content
+func waitForGraphElement(ctx context.Context) error {
+	// First wait for the graph element to be visible
+	if err := chromedp.Run(ctx, chromedp.WaitVisible("#graph", chromedp.NodeVisible)); err != nil {
+		return err
+	}
+
+	// Then check if it has content using polling
+	timeout := time.After(5 * time.Second)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timeout:
+			return fmt.Errorf("timeout waiting for graph content")
+		case <-ticker.C:
+			var hasContent bool
+			err := chromedp.Run(ctx, chromedp.Evaluate(`
+				(function() {
+					const graph = document.querySelector('#graph');
+					return graph && (graph.children.length > 0 || graph.innerHTML.trim().length > 0);
+				})()
+			`, &hasContent))
+			if err != nil {
+				return err
+			}
+			if hasContent {
+				return nil
+			}
+		}
+	}
+}
 
 func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byte, error) {
 	log := logger.Setup()
@@ -114,22 +214,40 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	}
 	spanRun.End()
 
-	// only wait 3 seconds for the page to load
-	loadingCtx, loadCancel := context.WithTimeout(chromeCtx, 4*time.Second)
+	// Wait for page to finish loading using network idle detection
+	loadingTimeout := getLoadingTimeout()
+	loadingCtx, loadCancel := context.WithTimeout(chromeCtx, loadingTimeout)
 	defer loadCancel()
 
 	_, spanLoad := tracing.Tracer().Start(
-		reqCtx, "chromedp.WaitReady",
+		reqCtx, "waitForPageLoad",
 	)
-	if err = chromedp.Run(loadingCtx, chromedp.Tasks{
-		chromedp.WaitReady("#loaded", chromedp.NodeVisible),
-		chromedp.Sleep(200 * time.Millisecond),
-	}); err != nil {
-		log.ErrorContext(loadingCtx, "loading", "err", err)
-		spanLoad.RecordError(err)
-		// don't return the error; just take a screenshot
-		// and continue ...
+
+	// Try network idle detection first (primary method)
+	networkIdleDuration := getNetworkIdleDuration()
+	log.DebugContext(reqCtx, "waiting for network idle", "duration", networkIdleDuration, "total_timeout", loadingTimeout)
+
+	if err = waitForNetworkIdle(loadingCtx, networkIdleDuration); err != nil {
+		log.WarnContext(reqCtx, "network idle detection failed, trying graph element validation", "err", err)
+
+		// Fallback to graph element validation
+		if err = waitForGraphElement(loadingCtx); err != nil {
+			log.WarnContext(reqCtx, "graph element validation failed, taking screenshot anyway", "err", err)
+			spanLoad.RecordError(err)
+			// Don't return the error; continue with screenshot as fallback
+		} else {
+			log.DebugContext(reqCtx, "graph element validation succeeded")
+		}
+	} else {
+		log.DebugContext(reqCtx, "network idle detection succeeded")
+
+		// Also validate graph element is present after network idle
+		if err = waitForGraphElement(loadingCtx); err != nil {
+			log.WarnContext(reqCtx, "graph element not ready after network idle, taking screenshot anyway", "err", err)
+			spanLoad.RecordError(err)
+		}
 	}
+
 	spanLoad.End()
 
 	// capture screenshot of an element

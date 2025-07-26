@@ -1,4 +1,4 @@
-FROM golang:1.23.4-bookworm AS build
+FROM golang:1.24-bookworm AS build
 
 ADD . /src
 
@@ -18,8 +18,8 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
 RUN ls -la
 
 # check debian version with
-#   docker run --rm -ti --entrypoint /bin/bash chromedp/headless-shell:133.0.6905.0
-FROM chromedp/headless-shell:133.0.6905.0
+#   docker run --rm -ti --entrypoint /bin/bash chromedp/headless-shell:140.0.7312.0
+FROM chromedp/headless-shell:140.0.7312.0
 
 RUN apt-get clean; apt-get update; apt install -y dumb-init procps
 
