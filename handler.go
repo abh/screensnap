@@ -71,8 +71,8 @@ func getLoadingTimeout() time.Duration {
 			return time.Duration(seconds) * time.Second
 		}
 	}
-	// Default to 10 seconds if not specified or invalid
-	return 10 * time.Second
+	// Default to 8 seconds if not specified or invalid
+	return 8 * time.Second
 }
 
 // waitForNetworkIdle waits until network activity subsides for the specified duration
@@ -80,6 +80,11 @@ func waitForNetworkIdle(ctx context.Context, idleDuration time.Duration) error {
 	var mu sync.Mutex
 	var lastRequestTime time.Time
 	requestActive := false
+	requestCount := 0
+	finishedCount := 0
+
+	log := logger.FromContext(ctx)
+	startTime := time.Now()
 
 	// Listen for network events
 	chromedp.ListenTarget(ctx, func(ev interface{}) {
@@ -89,9 +94,18 @@ func waitForNetworkIdle(ctx context.Context, idleDuration time.Duration) error {
 		switch ev.(type) {
 		case *network.EventRequestWillBeSent:
 			requestActive = true
+			requestCount++
 			lastRequestTime = time.Now()
+			log.DebugContext(ctx, "network request started",
+				"total_requests", requestCount,
+				"elapsed", time.Since(startTime))
 		case *network.EventLoadingFinished, *network.EventLoadingFailed:
+			finishedCount++
 			lastRequestTime = time.Now()
+			log.DebugContext(ctx, "network request finished",
+				"finished_requests", finishedCount,
+				"total_requests", requestCount,
+				"elapsed", time.Since(startTime))
 		}
 	})
 
@@ -99,13 +113,30 @@ func waitForNetworkIdle(ctx context.Context, idleDuration time.Duration) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
+	log.InfoContext(ctx, "network idle detection started",
+		"idle_duration", idleDuration)
+
 	for {
 		select {
 		case <-ctx.Done():
+			mu.Lock()
+			elapsed := time.Since(startTime)
+			log.InfoContext(ctx, "network idle detection cancelled",
+				"reason", ctx.Err(),
+				"elapsed", elapsed,
+				"requests_seen", requestCount,
+				"requests_finished", finishedCount)
+			mu.Unlock()
 			return ctx.Err()
 		case <-ticker.C:
 			mu.Lock()
 			if requestActive && time.Since(lastRequestTime) > idleDuration {
+				elapsed := time.Since(startTime)
+				log.InfoContext(ctx, "network idle detected",
+					"elapsed", elapsed,
+					"requests_seen", requestCount,
+					"requests_finished", finishedCount,
+					"time_since_last_request", time.Since(lastRequestTime))
 				mu.Unlock()
 				return nil
 			}
@@ -219,51 +250,98 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	loadingCtx, loadCancel := context.WithTimeout(chromeCtx, loadingTimeout)
 	defer loadCancel()
 
+	startTime := time.Now()
 	_, spanLoad := tracing.Tracer().Start(
 		reqCtx, "waitForPageLoad",
 	)
 
 	// Try network idle detection first (primary method)
 	networkIdleDuration := getNetworkIdleDuration()
-	log.DebugContext(reqCtx, "waiting for network idle", "duration", networkIdleDuration, "total_timeout", loadingTimeout)
+	log.InfoContext(reqCtx, "starting page load detection",
+		"network_idle_duration", networkIdleDuration,
+		"loading_timeout", loadingTimeout,
+		"start_time", startTime)
 
+	networkStart := time.Now()
 	if err = waitForNetworkIdle(loadingCtx, networkIdleDuration); err != nil {
-		log.WarnContext(reqCtx, "network idle detection failed, trying graph element validation", "err", err)
+		networkDuration := time.Since(networkStart)
+		log.InfoContext(reqCtx, "network idle detection failed",
+			"err", err,
+			"duration", networkDuration,
+			"elapsed_total", time.Since(startTime))
 
 		// Fallback to graph element validation
+		graphStart := time.Now()
 		if err = waitForGraphElement(loadingCtx); err != nil {
-			log.WarnContext(reqCtx, "graph element validation failed, taking screenshot anyway", "err", err)
+			graphDuration := time.Since(graphStart)
+			log.InfoContext(reqCtx, "graph element validation failed, proceeding with screenshot",
+				"err", err,
+				"graph_duration", graphDuration,
+				"elapsed_total", time.Since(startTime))
 			spanLoad.RecordError(err)
 			// Don't return the error; continue with screenshot as fallback
 		} else {
-			log.DebugContext(reqCtx, "graph element validation succeeded")
+			graphDuration := time.Since(graphStart)
+			log.InfoContext(reqCtx, "graph element validation succeeded",
+				"graph_duration", graphDuration,
+				"elapsed_total", time.Since(startTime))
 		}
 	} else {
-		log.DebugContext(reqCtx, "network idle detection succeeded")
+		networkDuration := time.Since(networkStart)
+		log.InfoContext(reqCtx, "network idle detection succeeded",
+			"network_duration", networkDuration,
+			"elapsed_total", time.Since(startTime))
 
 		// Also validate graph element is present after network idle
+		graphStart := time.Now()
 		if err = waitForGraphElement(loadingCtx); err != nil {
-			log.WarnContext(reqCtx, "graph element not ready after network idle, taking screenshot anyway", "err", err)
+			graphDuration := time.Since(graphStart)
+			log.InfoContext(reqCtx, "graph element not ready after network idle, proceeding with screenshot",
+				"err", err,
+				"graph_duration", graphDuration,
+				"elapsed_total", time.Since(startTime))
 			spanLoad.RecordError(err)
+		} else {
+			graphDuration := time.Since(graphStart)
+			log.InfoContext(reqCtx, "graph element validation succeeded after network idle",
+				"graph_duration", graphDuration,
+				"elapsed_total", time.Since(startTime))
 		}
 	}
 
 	spanLoad.End()
 
-	// capture screenshot of an element
+	// Always attempt screenshot regardless of loading detection results
 	var buf []byte
 
+	screenshotStart := time.Now()
 	_, spanShot := tracing.Tracer().Start(
 		reqCtx, "chromedp.Screenshot",
 	)
+
+	log.InfoContext(reqCtx, "attempting screenshot",
+		"elapsed_total", time.Since(startTime))
+
+	// Use the original chrome context for screenshot to avoid timeout issues
 	if err = chromedp.Run(chromeCtx, chromedp.Tasks{
 		chromedp.Screenshot(`#graph`, &buf, chromedp.NodeVisible),
 	}); err != nil {
-		log.ErrorContext(reqCtx, "screenshot", "err", err)
+		screenshotDuration := time.Since(screenshotStart)
+		log.ErrorContext(reqCtx, "screenshot failed",
+			"err", err,
+			"screenshot_duration", screenshotDuration,
+			"elapsed_total", time.Since(startTime))
 		spanShot.RecordError(err)
 		spanShot.End()
 		return nil, err
 	}
+
+	screenshotDuration := time.Since(screenshotStart)
+	totalDuration := time.Since(startTime)
+	log.InfoContext(reqCtx, "screenshot successful",
+		"screenshot_duration", screenshotDuration,
+		"total_duration", totalDuration,
+		"buffer_size", len(buf))
 	spanShot.End()
 
 	return buf, nil
