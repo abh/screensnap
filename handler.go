@@ -270,41 +270,47 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 			"duration", networkDuration,
 			"elapsed_total", time.Since(startTime))
 
-		// Fallback to graph element validation
-		graphStart := time.Now()
-		if err = waitForGraphElement(loadingCtx); err != nil {
-			graphDuration := time.Since(graphStart)
-			log.InfoContext(reqCtx, "graph element validation failed, proceeding with screenshot",
-				"err", err,
-				"graph_duration", graphDuration,
-				"elapsed_total", time.Since(startTime))
-			spanLoad.RecordError(err)
-			// Don't return the error; continue with screenshot as fallback
-		} else {
-			graphDuration := time.Since(graphStart)
-			log.InfoContext(reqCtx, "graph element validation succeeded",
-				"graph_duration", graphDuration,
-				"elapsed_total", time.Since(startTime))
-		}
+		// Skip graph element validation when network idle fails
+		// and proceed directly to screenshot
+		log.InfoContext(reqCtx, "skipping graph validation, proceeding with screenshot")
 	} else {
 		networkDuration := time.Since(networkStart)
 		log.InfoContext(reqCtx, "network idle detection succeeded",
 			"network_duration", networkDuration,
 			"elapsed_total", time.Since(startTime))
 
-		// Also validate graph element is present after network idle
-		graphStart := time.Now()
-		if err = waitForGraphElement(loadingCtx); err != nil {
-			graphDuration := time.Since(graphStart)
-			log.InfoContext(reqCtx, "graph element not ready after network idle, proceeding with screenshot",
+		// Debug: Check what elements exist on the page
+		debugStart := time.Now()
+		var pageInfo struct {
+			Title    string   `json:"title"`
+			Elements []string `json:"elements"`
+			HasGraph bool     `json:"hasGraph"`
+		}
+
+		err = chromedp.Run(chromeCtx, chromedp.Evaluate(`
+			(function() {
+				const elements = Array.from(document.querySelectorAll('*[id]')).map(el => el.id);
+				const graph = document.querySelector('#graph');
+				return {
+					title: document.title,
+					elements: elements.slice(0, 20), // limit to first 20 IDs
+					hasGraph: !!graph
+				};
+			})()
+		`, &pageInfo))
+
+		debugDuration := time.Since(debugStart)
+		if err != nil {
+			log.InfoContext(reqCtx, "page debug failed",
 				"err", err,
-				"graph_duration", graphDuration,
+				"debug_duration", debugDuration,
 				"elapsed_total", time.Since(startTime))
-			spanLoad.RecordError(err)
 		} else {
-			graphDuration := time.Since(graphStart)
-			log.InfoContext(reqCtx, "graph element validation succeeded after network idle",
-				"graph_duration", graphDuration,
+			log.InfoContext(reqCtx, "page debug info",
+				"title", pageInfo.Title,
+				"has_graph", pageInfo.HasGraph,
+				"element_ids", pageInfo.Elements,
+				"debug_duration", debugDuration,
 				"elapsed_total", time.Since(startTime))
 		}
 	}
@@ -322,18 +328,48 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	log.InfoContext(reqCtx, "attempting screenshot",
 		"elapsed_total", time.Since(startTime))
 
-	// Use the original chrome context for screenshot to avoid timeout issues
-	if err = chromedp.Run(chromeCtx, chromedp.Tasks{
-		chromedp.Screenshot(`#graph`, &buf, chromedp.NodeVisible),
-	}); err != nil {
+	// Try different screenshot strategies - use the actual selectors that exist
+	selectors := []string{".chart-container", "svg", "#graph", "body"}
+
+	var lastErr error
+	for i, selector := range selectors {
+		attemptStart := time.Now()
+		log.InfoContext(reqCtx, "trying screenshot selector",
+			"selector", selector,
+			"attempt", i+1,
+			"elapsed_total", time.Since(startTime))
+
+		err = chromedp.Run(chromeCtx, chromedp.Tasks{
+			chromedp.Screenshot(selector, &buf, chromedp.NodeVisible),
+		})
+
+		attemptDuration := time.Since(attemptStart)
+		if err == nil {
+			log.InfoContext(reqCtx, "screenshot successful with selector",
+				"selector", selector,
+				"attempt", i+1,
+				"attempt_duration", attemptDuration,
+				"buffer_size", len(buf))
+			break
+		} else {
+			log.InfoContext(reqCtx, "screenshot failed with selector",
+				"selector", selector,
+				"attempt", i+1,
+				"err", err,
+				"attempt_duration", attemptDuration)
+			lastErr = err
+		}
+	}
+
+	if err != nil {
 		screenshotDuration := time.Since(screenshotStart)
-		log.ErrorContext(reqCtx, "screenshot failed",
-			"err", err,
+		log.ErrorContext(reqCtx, "all screenshot attempts failed",
+			"last_err", lastErr,
 			"screenshot_duration", screenshotDuration,
 			"elapsed_total", time.Since(startTime))
-		spanShot.RecordError(err)
+		spanShot.RecordError(lastErr)
 		spanShot.End()
-		return nil, err
+		return nil, lastErr
 	}
 
 	screenshotDuration := time.Since(screenshotStart)
