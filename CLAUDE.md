@@ -46,6 +46,7 @@ go run .
 
 ### Docker
 ```bash
+go mod vendor
 docker build -t screensnap .
 docker run -p 8000:8000 -p 8001:8001 -e upstream_base=https://www.ntppool.org/ screensnap
 ```
@@ -69,7 +70,8 @@ curl http://localhost:8000/image/offset/216.239.35.12 -o screenshot.png
 
 ## CI/CD
 
-Uses Drone CI (.drone.yml) with:
-- Go 1.23.4 for testing and building
+Uses Woodpecker CI (.woodpecker.yaml) with:
+- Go 1.24 for testing and building
+- `go mod vendor` in CI before the Docker build; the Dockerfile builds with `-mod=vendor`, so run `go mod vendor` before a local `docker build`
 - Kaniko for Docker image building
-- Harbor registry for image storage
+- Harbor registry for image storage (branch, sha, build number and semver tags)

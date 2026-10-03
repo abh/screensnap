@@ -4,16 +4,8 @@ ADD . /src
 
 WORKDIR /src
 
-# bake dependencies into layer to avoid redownoading if they haven't changed.
-COPY go.mod .
-COPY go.sum .
-
-RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
-    go mod download
-
-RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
-    --mount=type=cache,id=gobuild,target=/root/.cache/go-build \
-    go build -v
+# dependencies are vendored by CI (go mod vendor) before the docker build
+RUN go build -mod=vendor -v
 
 RUN ls -la
 

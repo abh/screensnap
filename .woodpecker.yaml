@@ -1,0 +1,60 @@
+when:
+  - event: [push, pull_request, tag, manual]
+
+clone:
+  git:
+    image: woodpeckerci/plugin-git
+    settings:
+      tags: true
+
+variables:
+  - &go_env
+    GOMODCACHE: /go/pkg/mod
+    GOCACHE: /go/pkg/cache
+  - &go_volumes
+    - go-pkg:/go/pkg
+
+steps:
+  - name: vendor
+    image: golang:1.24
+    pull: true
+    environment: *go_env
+    volumes: *go_volumes
+    commands:
+      - go mod vendor
+
+  - name: test
+    image: golang:1.24
+    pull: true
+    environment: *go_env
+    volumes: *go_volumes
+    commands:
+      - go test -v ./...
+      - go build
+    depends_on: [vendor]
+
+  - name: generate-tags
+    image: ghcr.io/abh/woodpecker-docker-tags-plugin:0.2.1-abh
+    settings:
+      tags: |
+        branch
+        sha
+        raw -v build-${CI_PIPELINE_NUMBER}
+        semver --auto
+    when:
+      - event: [push, tag, manual]
+    depends_on: []
+
+  - name: docker
+    image: woodpeckerci/plugin-kaniko
+    settings:
+      registry: harbor.ntppool.org
+      repo: ntppool/screensnap
+      cache: true
+      username:
+        from_secret: harbor_username
+      password:
+        from_secret: harbor_password
+    when:
+      - event: [push, tag, manual]
+    depends_on: [test, generate-tags]
