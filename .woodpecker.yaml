@@ -16,7 +16,7 @@ variables:
 
 steps:
   - name: vendor
-    image: golang:1.24
+    image: golang:1.27
     pull: true
     environment: *go_env
     volumes: *go_volumes
@@ -24,7 +24,7 @@ steps:
       - go mod vendor
 
   - name: test
-    image: golang:1.24
+    image: golang:1.27
     pull: true
     environment: *go_env
     volumes: *go_volumes

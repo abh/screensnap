@@ -14,6 +14,7 @@ import (
 	"go.ntppool.org/common/metricsserver"
 	"go.ntppool.org/common/tracing"
 	"go.ntppool.org/common/version"
+	xffecho "go.ntppool.org/common/xff/echo"
 	"go.ntppool.org/common/xff/fastlyxff"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/labstack/echo/otelecho"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -126,11 +127,7 @@ func RunAPI(e *echo.Echo, parentCtx context.Context) error {
 		if err != nil {
 			return err
 		}
-		cdnTrustRanges, err := xff.EchoTrustOption()
-		if err != nil {
-			return err
-		}
-		trustOptions = append(trustOptions, cdnTrustRanges...)
+		trustOptions = append(trustOptions, xffecho.TrustOptions(xff)...)
 	} else {
 		log.Warn("Fastly IPs not configured (FASTLY_IPS)")
 	}

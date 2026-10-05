@@ -71,7 +71,7 @@ curl http://localhost:8000/image/offset/216.239.35.12 -o screenshot.png
 ## CI/CD
 
 Uses Woodpecker CI (.woodpecker.yaml) with:
-- Go 1.24 for testing and building
+- Go 1.27 for testing and building
 - `go mod vendor` in CI before the Docker build; the Dockerfile builds with `-mod=vendor`, so run `go mod vendor` before a local `docker build`
 - Kaniko for Docker image building
 - Harbor registry for image storage (branch, sha, build number and semver tags)
