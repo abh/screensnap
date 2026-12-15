@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"strconv"
-	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -16,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
 	"go.ntppool.org/common/logger"
@@ -31,7 +29,7 @@ func offsetHandler(mainCtx context.Context, upstream string) func(echo.Context) 
 		ipStr := c.Param("ip")
 		log.InfoContext(ctx, "offsetHandler", "ip", ipStr)
 
-		buf, err := takeScreenshot(mainCtx, ctx, upstream, ipStr)
+		buf, status, err := takeScreenshot(mainCtx, ctx, upstream, ipStr)
 		if err != nil {
 			var hErr *httpErr
 			if errors.As(err, &hErr) {
@@ -47,141 +45,48 @@ func offsetHandler(mainCtx context.Context, upstream string) func(echo.Context) 
 			return c.String(http.StatusBadGateway, "empty response")
 		}
 
+		c.Response().Header().Set("X-Chart-Status", status)
+		if status != chartStatusLoaded {
+			// still return the image, but don't let a spinner or
+			// error image be cached; the next request can try again
+			c.Response().Header().Set("Cache-Control", "no-store")
+			log.WarnContext(ctx, "chart not rendered, returning screenshot anyway", "ip", ipStr, "status", status)
+		}
+
 		return c.Blob(200, "image/png", buf)
 	}
 }
 
+const (
+	// overall time budget for one screenshot (navigate, render, capture)
+	screenshotTimeout = 25 * time.Second
+	// how long to wait for the chart data to load and render; the
+	// chart component retries the data fetch with 1s+2s backoff
+	renderTimeout = 12 * time.Second
+
+	chartStatusLoaded  = "loaded"
+	chartStatusError   = "error"
+	chartStatusTimeout = "timeout"
+)
+
+// chartStateJS returns "loaded" once the <ntp-server-chart> web
+// component has fetched its data and drawn the SVG, "error" if the
+// component gave up, and false while it is still loading.
+const chartStateJS = `(() => {
+	const c = document.querySelector('ntp-server-chart');
+	if (!c) return false;
+	if (c.hasError) return 'error';
+	if (c.data && !c.isLoading && c.querySelector('.chart-container svg')
+		&& !c.querySelector('.chart-loading')) return 'loaded';
+	return false;
+})()`
+
+// waitFrameJS resolves after the next paint
+const waitFrameJS = `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`
+
 var propagator = propagation.TraceContext{}
 
-// getNetworkIdleDuration returns the network idle duration from environment variable or default
-func getNetworkIdleDuration() time.Duration {
-	if durStr := os.Getenv("NETWORK_IDLE_DURATION"); durStr != "" {
-		if dur, err := time.ParseDuration(durStr); err == nil {
-			return dur
-		}
-	}
-	// Default to 1 second if not specified or invalid
-	return 1 * time.Second
-}
-
-// getLoadingTimeout returns the total loading timeout from environment variable or default
-func getLoadingTimeout() time.Duration {
-	if timeoutStr := os.Getenv("LOADING_TIMEOUT"); timeoutStr != "" {
-		if seconds, err := strconv.Atoi(timeoutStr); err == nil && seconds > 0 {
-			return time.Duration(seconds) * time.Second
-		}
-	}
-	// Default to 8 seconds if not specified or invalid
-	return 8 * time.Second
-}
-
-// waitForNetworkIdle waits until network activity subsides for the specified duration
-func waitForNetworkIdle(ctx context.Context, idleDuration time.Duration) error {
-	var mu sync.Mutex
-	var lastRequestTime time.Time
-	requestActive := false
-	requestCount := 0
-	finishedCount := 0
-
-	log := logger.FromContext(ctx)
-	startTime := time.Now()
-
-	// Listen for network events
-	chromedp.ListenTarget(ctx, func(ev interface{}) {
-		mu.Lock()
-		defer mu.Unlock()
-
-		switch ev.(type) {
-		case *network.EventRequestWillBeSent:
-			requestActive = true
-			requestCount++
-			lastRequestTime = time.Now()
-			log.DebugContext(ctx, "network request started",
-				"total_requests", requestCount,
-				"elapsed", time.Since(startTime))
-		case *network.EventLoadingFinished, *network.EventLoadingFailed:
-			finishedCount++
-			lastRequestTime = time.Now()
-			log.DebugContext(ctx, "network request finished",
-				"finished_requests", finishedCount,
-				"total_requests", requestCount,
-				"elapsed", time.Since(startTime))
-		}
-	})
-
-	// Wait for network to become idle
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	log.InfoContext(ctx, "network idle detection started",
-		"idle_duration", idleDuration)
-
-	for {
-		select {
-		case <-ctx.Done():
-			mu.Lock()
-			elapsed := time.Since(startTime)
-			log.InfoContext(ctx, "network idle detection cancelled",
-				"reason", ctx.Err(),
-				"elapsed", elapsed,
-				"requests_seen", requestCount,
-				"requests_finished", finishedCount)
-			mu.Unlock()
-			return ctx.Err()
-		case <-ticker.C:
-			mu.Lock()
-			if requestActive && time.Since(lastRequestTime) > idleDuration {
-				elapsed := time.Since(startTime)
-				log.InfoContext(ctx, "network idle detected",
-					"elapsed", elapsed,
-					"requests_seen", requestCount,
-					"requests_finished", finishedCount,
-					"time_since_last_request", time.Since(lastRequestTime))
-				mu.Unlock()
-				return nil
-			}
-			mu.Unlock()
-		}
-	}
-}
-
-// waitForGraphElement waits for the graph element to be present and have content
-func waitForGraphElement(ctx context.Context) error {
-	// First wait for the graph element to be visible
-	if err := chromedp.Run(ctx, chromedp.WaitVisible("#graph", chromedp.NodeVisible)); err != nil {
-		return err
-	}
-
-	// Then check if it has content using polling
-	timeout := time.After(5 * time.Second)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timeout:
-			return fmt.Errorf("timeout waiting for graph content")
-		case <-ticker.C:
-			var hasContent bool
-			err := chromedp.Run(ctx, chromedp.Evaluate(`
-				(function() {
-					const graph = document.querySelector('#graph');
-					return graph && (graph.children.length > 0 || graph.innerHTML.trim().length > 0);
-				})()
-			`, &hasContent))
-			if err != nil {
-				return err
-			}
-			if hasContent {
-				return nil
-			}
-		}
-	}
-}
-
-func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byte, error) {
+func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byte, string, error) {
 	log := logger.Setup()
 	reqCtx, span := tracing.Tracer().Start(
 		reqCtx, "takeScreenshot",
@@ -194,7 +99,7 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	)
 	defer cancel() // this will close the tab
 
-	chromeCtx, timeoutCancel := context.WithTimeout(chromeCtx, 15*time.Second)
+	chromeCtx, timeoutCancel := context.WithTimeout(chromeCtx, screenshotTimeout)
 	defer timeoutCancel()
 
 	url := fmt.Sprintf("%s/scores/%s?graph_only=1", upstream, ip)
@@ -230,155 +135,72 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	if err != nil {
 		spanRun.RecordError(err)
 		spanRun.End()
-		return nil, err
+		return nil, "", err
 	}
 	if resp.Status != 200 {
 		if resp.Status == 404 {
 			spanRun.End()
-			return nil, &httpErr{status: 404}
+			return nil, "", &httpErr{status: 404}
 		}
 		err := fmt.Errorf("response status %d", resp.Status)
 		spanRun.RecordError(err)
 		log.WarnContext(reqCtx, "invalid response status", "status", resp.Status, "url", url)
 		spanRun.End()
-		return nil, err
+		return nil, "", err
 	}
 	spanRun.End()
 
-	// Wait for page to finish loading using network idle detection
-	loadingTimeout := getLoadingTimeout()
-	loadingCtx, loadCancel := context.WithTimeout(chromeCtx, loadingTimeout)
-	defer loadCancel()
-
-	startTime := time.Now()
+	// wait for the chart component to load its data and render
 	_, spanLoad := tracing.Tracer().Start(
-		reqCtx, "waitForPageLoad",
+		reqCtx, "chromedp.WaitRendered",
 	)
-
-	// Try network idle detection first (primary method)
-	networkIdleDuration := getNetworkIdleDuration()
-	log.InfoContext(reqCtx, "starting page load detection",
-		"network_idle_duration", networkIdleDuration,
-		"loading_timeout", loadingTimeout,
-		"start_time", startTime)
-
-	networkStart := time.Now()
-	if err = waitForNetworkIdle(loadingCtx, networkIdleDuration); err != nil {
-		networkDuration := time.Since(networkStart)
-		log.InfoContext(reqCtx, "network idle detection failed",
-			"err", err,
-			"duration", networkDuration,
-			"elapsed_total", time.Since(startTime))
-
-		// Skip graph element validation when network idle fails
-		// and proceed directly to screenshot
-		log.InfoContext(reqCtx, "skipping graph validation, proceeding with screenshot")
-	} else {
-		networkDuration := time.Since(networkStart)
-		log.InfoContext(reqCtx, "network idle detection succeeded",
-			"network_duration", networkDuration,
-			"elapsed_total", time.Since(startTime))
-
-		// Debug: Check what elements exist on the page
-		debugStart := time.Now()
-		var pageInfo struct {
-			Title    string   `json:"title"`
-			Elements []string `json:"elements"`
-			HasGraph bool     `json:"hasGraph"`
+	status := chartStatusTimeout
+	var state string
+	err = chromedp.Run(chromeCtx, chromedp.Poll(chartStateJS, &state,
+		chromedp.WithPollingInterval(100*time.Millisecond),
+		chromedp.WithPollingTimeout(renderTimeout),
+	))
+	switch {
+	case err == nil && state == chartStatusLoaded:
+		status = chartStatusLoaded
+		// let layout and paint finish before capturing
+		var painted bool
+		if err := chromedp.Run(chromeCtx, chromedp.Evaluate(waitFrameJS, &painted,
+			func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
+				return p.WithAwaitPromise(true)
+			},
+		)); err != nil {
+			log.WarnContext(reqCtx, "waiting for paint", "err", err)
 		}
-
-		err = chromedp.Run(chromeCtx, chromedp.Evaluate(`
-			(function() {
-				const elements = Array.from(document.querySelectorAll('*[id]')).map(el => el.id);
-				const graph = document.querySelector('#graph');
-				return {
-					title: document.title,
-					elements: elements.slice(0, 20), // limit to first 20 IDs
-					hasGraph: !!graph
-				};
-			})()
-		`, &pageInfo))
-
-		debugDuration := time.Since(debugStart)
-		if err != nil {
-			log.InfoContext(reqCtx, "page debug failed",
-				"err", err,
-				"debug_duration", debugDuration,
-				"elapsed_total", time.Since(startTime))
-		} else {
-			log.InfoContext(reqCtx, "page debug info",
-				"title", pageInfo.Title,
-				"has_graph", pageInfo.HasGraph,
-				"element_ids", pageInfo.Elements,
-				"debug_duration", debugDuration,
-				"elapsed_total", time.Since(startTime))
-		}
+	case err == nil && state == chartStatusError:
+		status = chartStatusError
+		spanLoad.RecordError(fmt.Errorf("chart reported an error"))
+	case err != nil:
+		// don't return the error; take a screenshot of whatever
+		// is there and continue ...
+		log.WarnContext(reqCtx, "waiting for chart to render", "err", err)
+		spanLoad.RecordError(err)
 	}
-
+	spanLoad.SetAttributes(attribute.String("chart.status", status))
 	spanLoad.End()
 
-	// Always attempt screenshot regardless of loading detection results
+	// capture screenshot of an element
 	var buf []byte
 
-	screenshotStart := time.Now()
 	_, spanShot := tracing.Tracer().Start(
 		reqCtx, "chromedp.Screenshot",
 	)
-
-	log.InfoContext(reqCtx, "attempting screenshot",
-		"elapsed_total", time.Since(startTime))
-
-	// Try different screenshot strategies - use the actual selectors that exist
-	selectors := []string{".chart-container", "svg", "#graph", "body"}
-
-	var lastErr error
-	for i, selector := range selectors {
-		attemptStart := time.Now()
-		log.InfoContext(reqCtx, "trying screenshot selector",
-			"selector", selector,
-			"attempt", i+1,
-			"elapsed_total", time.Since(startTime))
-
-		err = chromedp.Run(chromeCtx, chromedp.Tasks{
-			chromedp.Screenshot(selector, &buf, chromedp.NodeVisible),
-		})
-
-		attemptDuration := time.Since(attemptStart)
-		if err == nil {
-			log.InfoContext(reqCtx, "screenshot successful with selector",
-				"selector", selector,
-				"attempt", i+1,
-				"attempt_duration", attemptDuration,
-				"buffer_size", len(buf))
-			break
-		} else {
-			log.InfoContext(reqCtx, "screenshot failed with selector",
-				"selector", selector,
-				"attempt", i+1,
-				"err", err,
-				"attempt_duration", attemptDuration)
-			lastErr = err
-		}
-	}
-
-	if err != nil {
-		screenshotDuration := time.Since(screenshotStart)
-		log.ErrorContext(reqCtx, "all screenshot attempts failed",
-			"last_err", lastErr,
-			"screenshot_duration", screenshotDuration,
-			"elapsed_total", time.Since(startTime))
-		spanShot.RecordError(lastErr)
+	if err = chromedp.Run(chromeCtx, chromedp.Tasks{
+		// the custom element is display:inline; the block-level
+		// container inside it holds the chart (or the loading/error message)
+		chromedp.Screenshot(`ntp-server-chart .chart-container`, &buf, chromedp.NodeVisible, chromedp.ByQuery),
+	}); err != nil {
+		log.ErrorContext(reqCtx, "screenshot", "err", err)
+		spanShot.RecordError(err)
 		spanShot.End()
-		return nil, lastErr
+		return nil, status, err
 	}
-
-	screenshotDuration := time.Since(screenshotStart)
-	totalDuration := time.Since(startTime)
-	log.InfoContext(reqCtx, "screenshot successful",
-		"screenshot_duration", screenshotDuration,
-		"total_duration", totalDuration,
-		"buffer_size", len(buf))
 	spanShot.End()
 
-	return buf, nil
+	return buf, status, nil
 }

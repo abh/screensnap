@@ -9,7 +9,7 @@ Screensnap is a web service that generates PNG screenshots of NTP Pool server me
 ## Architecture
 
 - **main.go**: Server setup with Echo HTTP framework, tracing, health checks, and metrics server
-- **handler.go**: Core screenshot functionality using chromedp to capture specific DOM elements. Uses network idle detection and graph element validation for reliable page loading detection.
+- **handler.go**: Core screenshot functionality using chromedp to capture specific DOM elements. Waits for the `<ntp-server-chart>` web component to report that its chart is loaded (or failed) before taking the screenshot.
 - **pdf/**: Contains example PDF generation code (not used in main service)
 
 The service runs three servers concurrently:
@@ -65,8 +65,6 @@ curl http://localhost:8000/image/offset/216.239.35.12 -o screenshot.png
 
 - `upstream_base`: Required base URL for NTP Pool (e.g., https://www.ntppool.org/)
 - `FASTLY_IPS`: Optional path to Fastly IP ranges file for CDN trust configuration
-- `NETWORK_IDLE_DURATION`: Optional duration to wait for network idle (e.g., "1s", "500ms"). Default: 1s
-- `LOADING_TIMEOUT`: Optional total timeout for page loading in seconds. Default: 10 seconds
 
 ## CI/CD
 
