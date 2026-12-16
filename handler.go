@@ -20,7 +20,10 @@ import (
 	"go.ntppool.org/common/tracing"
 )
 
-func offsetHandler(mainCtx context.Context, upstream string) func(echo.Context) error {
+// offsetHandler serves screenshots; a non-nil sem limits how many are
+// taken at once (its capacity), the rest wait for a free slot. A nil
+// sem means no limit.
+func offsetHandler(mainCtx context.Context, upstream string, sem chan struct{}) func(echo.Context) error {
 	return func(c echo.Context) error {
 		ctx := c.Request().Context()
 		log := logger.FromContext(ctx)
@@ -28,6 +31,21 @@ func offsetHandler(mainCtx context.Context, upstream string) func(echo.Context) 
 
 		ipStr := c.Param("ip")
 		log.InfoContext(ctx, "offsetHandler", "ip", ipStr)
+
+		if sem != nil {
+			queued := time.Now()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				// the client went away while waiting; nobody to send an image to
+				return ctx.Err()
+			}
+			if wait := time.Since(queued); wait > 100*time.Millisecond {
+				log.InfoContext(ctx, "waited for a free screenshot slot", "ip", ipStr, "wait", wait)
+			}
+			span.SetAttributes(attribute.Int64("screenshot.queue_wait_ms", time.Since(queued).Milliseconds()))
+		}
 
 		buf, status, err := takeScreenshot(mainCtx, ctx, upstream, ipStr)
 		if err != nil {
