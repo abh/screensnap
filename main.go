@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,14 +56,25 @@ func main() {
 	parentCtx, execCancel := chromedp.NewExecAllocator(srvContext, opts...)
 	defer execCancel()
 
-	// create a new browser
-	browserCtx, cancel := chromedp.NewContext(context.Background())
-	defer cancel()
-
-	// start the browser without a timeout
-	if err := chromedp.Run(browserCtx); err != nil {
+	// each request starts its own browser from parentCtx; just check
+	// once at startup that Chrome can be launched, then close it again
+	// rather than keeping an unused browser running
+	if err := checkBrowser(parentCtx); err != nil {
 		log.ErrorContext(srvContext, "start browser (chromedp.Run)", "err", err)
 		os.Exit(10)
+	}
+
+	// validate before starting any servers, so a bad value stops
+	// the process instead of leaving it half running
+	limit, err := maxConcurrent()
+	if err != nil {
+		log.ErrorContext(srvContext, "configuration", "err", err)
+		os.Exit(2)
+	}
+	if limit > 0 {
+		log.Info("screenshot concurrency", "max", limit)
+	} else {
+		log.Info("screenshot concurrency", "max", "unlimited")
 	}
 
 	healthSrv := health.NewServer(func(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +98,7 @@ func main() {
 	e := echo.New()
 
 	g.Go(func() error {
-		return RunAPI(e, parentCtx)
+		return RunAPI(e, parentCtx, limit)
 	})
 
 	g.Go(func() error {
@@ -113,7 +125,36 @@ func main() {
 	}
 }
 
-func RunAPI(e *echo.Echo, parentCtx context.Context) error {
+// checkBrowser launches a browser with the allocator's options and
+// closes it again.
+func checkBrowser(parentCtx context.Context) error {
+	ctx, cancel := chromedp.NewContext(parentCtx)
+	defer cancel()
+
+	ctx, timeoutCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer timeoutCancel()
+
+	return chromedp.Run(ctx)
+}
+
+// maxConcurrent returns how many screenshots may be taken at once,
+// from SCREENSNAP_MAX_CONCURRENT; 0 (the default) means no limit.
+// Each screenshot runs its own Chrome; on small hosts too many at
+// once starve each other of CPU and all of them time out, so set a
+// limit there (e.g. 1 or 2 on a single vCPU).
+func maxConcurrent() (int, error) {
+	v := os.Getenv("SCREENSNAP_MAX_CONCURRENT")
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("SCREENSNAP_MAX_CONCURRENT must be 0 (no limit) or a positive integer, got %q", v)
+	}
+	return n, nil
+}
+
+func RunAPI(e *echo.Echo, parentCtx context.Context, limit int) error {
 	log := logger.Setup()
 
 	trustOptions := []echo.TrustOption{
@@ -176,7 +217,11 @@ func RunAPI(e *echo.Echo, parentCtx context.Context) error {
 	}
 	upstream = strings.TrimSuffix(upstream, "/")
 
-	e.Add("GET", "/image/offset/:ip", offsetHandler(parentCtx, upstream))
+	var sem chan struct{} // nil: no limit
+	if limit > 0 {
+		sem = make(chan struct{}, limit)
+	}
+	e.Add("GET", "/image/offset/:ip", offsetHandler(parentCtx, upstream, sem))
 	e.Add("GET", "/__health", func(c echo.Context) error {
 		// todo: check that the browser actually works
 		return c.String(200, "ok")
