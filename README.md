@@ -18,6 +18,15 @@ something with the returned PNG.
 curl http://localhost:8000/image/offset/216.239.35.12 -o out.png
 ```
 
+Responses:
+
+| Status | Meaning |
+|---|---|
+| `200` | The PNG of the rendered chart, with `X-Chart-Status: loaded`. |
+| `404` | The NTP Pool website doesn't know the server. |
+| `502` | The chart didn't render: `X-Chart-Status` is `error` (the chart reported an error) or `timeout` (it was still loading after 12 seconds). No image; sent with `Cache-Control: no-store`. |
+| `500` | Any other failure, e.g. Chrome or the page didn't load. |
+
 ## Configuration
 
 Environment variables:

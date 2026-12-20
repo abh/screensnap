@@ -36,7 +36,6 @@ func offsetHandler(mainCtx context.Context, upstream string, sem chan struct{}) 
 			queued := time.Now()
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
 			case <-ctx.Done():
 				// the client went away while waiting; nobody to send an image to
 				return ctx.Err()
@@ -47,13 +46,25 @@ func offsetHandler(mainCtx context.Context, upstream string, sem chan struct{}) 
 			span.SetAttributes(attribute.Int64("screenshot.queue_wait_ms", time.Since(queued).Milliseconds()))
 		}
 
-		buf, status, err := takeScreenshot(mainCtx, ctx, upstream, ipStr)
+		buf, err := takeScreenshot(mainCtx, ctx, upstream, ipStr)
+		if sem != nil {
+			// free the slot before writing the response, so a slow
+			// client doesn't hold up the next screenshot
+			<-sem
+		}
 		if err != nil {
 			var hErr *httpErr
 			if errors.As(err, &hErr) {
 				if hErr.status == 404 {
 					return c.String(404, "Not found")
 				}
+			}
+			var cErr *chartErr
+			if errors.As(err, &cErr) {
+				c.Response().Header().Set("X-Chart-Status", cErr.status)
+				c.Response().Header().Set("Cache-Control", "no-store")
+				log.WarnContext(ctx, "chart not rendered", "ip", ipStr, "status", cErr.status)
+				return c.String(http.StatusBadGateway, err.Error())
 			}
 			return c.String(500, err.Error())
 		}
@@ -63,14 +74,7 @@ func offsetHandler(mainCtx context.Context, upstream string, sem chan struct{}) 
 			return c.String(http.StatusBadGateway, "empty response")
 		}
 
-		c.Response().Header().Set("X-Chart-Status", status)
-		if status != chartStatusLoaded {
-			// still return the image, but don't let a spinner or
-			// error image be cached; the next request can try again
-			c.Response().Header().Set("Cache-Control", "no-store")
-			log.WarnContext(ctx, "chart not rendered, returning screenshot anyway", "ip", ipStr, "status", status)
-		}
-
+		c.Response().Header().Set("X-Chart-Status", chartStatusLoaded)
 		return c.Blob(200, "image/png", buf)
 	}
 }
@@ -102,9 +106,22 @@ const chartStateJS = `(() => {
 // waitFrameJS resolves after the next paint
 const waitFrameJS = `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`
 
+// chartErr means the chart did not render: the component reported an
+// error, or it was still loading when renderTimeout ran out.
+type chartErr struct {
+	status string // chartStatusError or chartStatusTimeout
+}
+
+func (e *chartErr) Error() string {
+	if e.status == chartStatusTimeout {
+		return fmt.Sprintf("chart did not render within %s", renderTimeout)
+	}
+	return "chart reported an error"
+}
+
 var propagator = propagation.TraceContext{}
 
-func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byte, string, error) {
+func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byte, error) {
 	log := logger.Setup()
 	reqCtx, span := tracing.Tracer().Start(
 		reqCtx, "takeScreenshot",
@@ -119,6 +136,9 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 
 	chromeCtx, timeoutCancel := context.WithTimeout(chromeCtx, screenshotTimeout)
 	defer timeoutCancel()
+	// stop Chrome if the client goes away
+	stop := context.AfterFunc(reqCtx, timeoutCancel)
+	defer stop()
 
 	url := fmt.Sprintf("%s/scores/%s?graph_only=1", upstream, ip)
 
@@ -153,18 +173,18 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	if err != nil {
 		spanRun.RecordError(err)
 		spanRun.End()
-		return nil, "", err
+		return nil, err
 	}
 	if resp.Status != 200 {
 		if resp.Status == 404 {
 			spanRun.End()
-			return nil, "", &httpErr{status: 404}
+			return nil, &httpErr{status: 404}
 		}
 		err := fmt.Errorf("response status %d", resp.Status)
 		spanRun.RecordError(err)
 		log.WarnContext(reqCtx, "invalid response status", "status", resp.Status, "url", url)
 		spanRun.End()
-		return nil, "", err
+		return nil, err
 	}
 	spanRun.End()
 
@@ -172,34 +192,38 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	_, spanLoad := tracing.Tracer().Start(
 		reqCtx, "chromedp.WaitRendered",
 	)
-	status := chartStatusTimeout
 	var state string
 	err = chromedp.Run(chromeCtx, chromedp.Poll(chartStateJS, &state,
 		chromedp.WithPollingInterval(100*time.Millisecond),
 		chromedp.WithPollingTimeout(renderTimeout),
 	))
 	switch {
-	case err == nil && state == chartStatusLoaded:
-		status = chartStatusLoaded
+	case errors.Is(err, chromedp.ErrPollingTimeout):
+		err = &chartErr{status: chartStatusTimeout}
+	case err != nil:
+		err = fmt.Errorf("waiting for chart to render: %w", err)
+	case state == chartStatusError:
+		err = &chartErr{status: chartStatusError}
+	case state != chartStatusLoaded:
+		err = fmt.Errorf("unexpected chart state %q", state)
+	default:
 		// let layout and paint finish before capturing
 		var painted bool
-		if err := chromedp.Run(chromeCtx, chromedp.Evaluate(waitFrameJS, &painted,
+		if err = chromedp.Run(chromeCtx, chromedp.Evaluate(waitFrameJS, &painted,
 			func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
 				return p.WithAwaitPromise(true)
 			},
 		)); err != nil {
-			log.WarnContext(reqCtx, "waiting for paint", "err", err)
+			err = fmt.Errorf("waiting for paint: %w", err)
 		}
-	case err == nil && state == chartStatusError:
-		status = chartStatusError
-		spanLoad.RecordError(fmt.Errorf("chart reported an error"))
-	case err != nil:
-		// don't return the error; take a screenshot of whatever
-		// is there and continue ...
-		log.WarnContext(reqCtx, "waiting for chart to render", "err", err)
-		spanLoad.RecordError(err)
 	}
-	spanLoad.SetAttributes(attribute.String("chart.status", status))
+	if err != nil {
+		log.WarnContext(reqCtx, "chart not rendered", "err", err)
+		spanLoad.RecordError(err)
+		spanLoad.End()
+		return nil, err
+	}
+	spanLoad.SetAttributes(attribute.String("chart.status", chartStatusLoaded))
 	spanLoad.End()
 
 	// capture screenshot of an element
@@ -210,15 +234,15 @@ func takeScreenshot(mainCtx, reqCtx context.Context, upstream, ip string) ([]byt
 	)
 	if err = chromedp.Run(chromeCtx, chromedp.Tasks{
 		// the custom element is display:inline; the block-level
-		// container inside it holds the chart (or the loading/error message)
+		// container inside it holds the chart
 		chromedp.Screenshot(`ntp-server-chart .chart-container`, &buf, chromedp.NodeVisible, chromedp.ByQuery),
 	}); err != nil {
 		log.ErrorContext(reqCtx, "screenshot", "err", err)
 		spanShot.RecordError(err)
 		spanShot.End()
-		return nil, status, err
+		return nil, err
 	}
 	spanShot.End()
 
-	return buf, status, nil
+	return buf, nil
 }
